@@ -25,7 +25,7 @@ from app.pipelines.decision.scoring import (
 )
 from app.pipelines.knowledge.store import Case, KnowledgeBase
 from app.pipelines.memory import MemoryStore, build_profile, match_whitelist, should_notify
-from app.pipelines.notify.guardian import notify_guardian
+from app.pipelines.notify.guardian import notify_guardian, record_ack_in_session
 from app.pipelines.notify.report_builder import build_report
 from app.pipelines.text import llm, rules
 from app.pipelines.text.normalize import mask_sensitive, normalize
@@ -52,6 +52,10 @@ LEVEL_ACTIONS: dict[Level, list[str]] = {
     Level.L3: ["全屏拦截", "语音告警", "通知监护人", "一键拨打 96110"],
 }
 
+# T-18：证据说话人只认这三种值；轮次快照最多留这么多轮（长会话不让内存无限涨）
+SPEAKERS = {"them", "me", "system"}
+MAX_ROUNDS = 100
+
 
 @dataclass
 class SessionState:
@@ -64,6 +68,8 @@ class SessionState:
     last_decision: Decision | None = None
     # 会话内已走到的剧本阶段（0–4），只增不减（T-07）
     stage_index: int = 0
+    # 逐轮快照（T-18）：报告曲线与"第几轮发生了什么"的事实来源，只保留最近 MAX_ROUNDS 轮
+    rounds: list[dict[str, object]] = field(default_factory=list)
 
 
 class DetectionEngine:
@@ -77,18 +83,50 @@ class DetectionEngine:
     def _state(self, session_id: str, role: str) -> SessionState:
         state = self.sessions.get(session_id)
         if state is None:
-            state = SessionState(session_id=session_id, role=role)
+            # T-19：内存只做热缓存，缓存缺失就从库里回读（重启后仍能接上上一段会话）
+            state = self._hydrate(session_id) or SessionState(session_id=session_id, role=role)
             self.sessions[session_id] = state
         if role:
             state.role = role
         return state
 
+    def _hydrate(self, session_id: str) -> SessionState | None:
+        record = self.store.load_session(session_id)
+        if record is None:
+            return None
+        return SessionState(
+            session_id=record.session_id,
+            role=record.role,
+            turns=record.turns,
+            texts=list(record.texts),
+            evidence=[Evidence(**item) for item in record.evidence],
+            notifications=list(record.notifications),
+            last_decision=Decision(**record.last_decision) if record.last_decision else None,
+            stage_index=record.stage_index,
+            rounds=list(record.rounds),
+        )
+
+    def _persist(self, state: SessionState) -> None:
+        """把本轮结束后的会话状态整体落库（含 rounds / stage_index / kb_version）。"""
+        self.store.save_session(state, kb_version=self.kb.kb_version)
+
     # ---------- 主流程 ----------
-    def detect_text(self, text: str, session_id: str = "default", role: str = "normal"):
+    def detect_text(
+        self,
+        text: str,
+        session_id: str = "default",
+        role: str = "normal",
+        turn: int = 0,
+        speaker: str = "them",
+    ):
         started = time.perf_counter()
         clean = normalize(text)
         masked = mask_sensitive(clean)
         state = self._state(session_id, role)
+        # T-18：轮次与说话人由调用方给（前端知道"这是对话第几条、谁说的"）；
+        # 没给就按本会话的检测次序编号，旧客户端行为不变。
+        round_turn = turn if turn > 0 else state.turns + 1
+        voice = speaker if speaker in SPEAKERS else "them"
 
         evidence: list[Evidence] = rules.extract(masked)
         self.store.record_turn(session_id, masked, role)
@@ -107,10 +145,15 @@ class DetectionEngine:
             state.turns += 1
             state.texts.append(masked)
             state.last_decision = decision
+            self._append_round(state, round_turn, decision, None, masked)
+            self._persist(state)
             return None, decision, (time.perf_counter() - started) * 1000
 
         context = self.store.context_evidence(session_id)
         if context is not None:
+            # 上下文摘要不是某一方说的话，标成 system，避免被误当成"对方说的"
+            context.speaker = "system"
+            context.turn = round_turn
             evidence.insert(0, context)
 
         script = self._match_script(masked)
@@ -142,6 +185,8 @@ class DetectionEngine:
             )
 
         # 证据累积（T-07）：历史证据参与本轮打分，但只保留最近 40 条，防止越滚越大
+        # T-18：本轮新证据统一盖"第几轮、谁说的"两个戳（已有的不覆盖）
+        self._stamp_evidence(evidence, round_turn, voice)
         scored = dedupe([*state.evidence[-40:], *evidence])
         state.stage_index = max(state.stage_index, self._stage_pos(script))
         stage_floor = STAGE_FLOOR_SCORE if state.stage_index >= STAGE_FLOOR_FROM else 0.0
@@ -193,8 +238,9 @@ class DetectionEngine:
             # T-09 冷却只压"再推一次通知"，不压"记一条告警"：
             # 告警本身要落盘可审计，否则 30 分钟内的第二通电话在报告里会凭空消失。
             alert = self._open_alert(state, decision)
-            self.store.record_alert(alert)
+            # 先判冷却、再写库：否则本轮刚建的告警会被 recent_alerts 看到，把自己压掉
             allow, why = should_notify(self.store, session_id, level)
+            self.store.record_alert(alert)
             if allow:
                 # T-11：分级推送交给 notify 层（L1 站内 / L2 +语音 / L3 +监护人），engine 不再挑档
                 note = notify_guardian(alert, decision)
@@ -202,6 +248,8 @@ class DetectionEngine:
             else:
                 reasons.append(why)
 
+        self._append_round(state, round_turn, decision, alert, masked)
+        self._persist(state)
         latency_ms = (time.perf_counter() - started) * 1000
         log.info(
             "文本检测完成",
@@ -285,26 +333,74 @@ class DetectionEngine:
             created_at=datetime.now().isoformat(timespec="seconds"),
             status=AlertStatus.OPEN,
             actions=LEVEL_ACTIONS[decision.level],
+            kb_version=self.kb.kb_version,
         )
         self.alerts[alert.id] = alert
         return alert
 
+    # ---------- 轮次与证据归属（T-18） ----------
+    def _stamp_evidence(self, evidence: list[Evidence], turn: int, speaker: str) -> None:
+        """给本轮证据补上"第几轮、谁说的"；已有值不覆盖（历史证据保留原出处）。"""
+        for ev in evidence:
+            if not ev.turn:
+                ev.turn = turn
+            if not ev.speaker:
+                ev.speaker = speaker
+
+    def _append_round(
+        self,
+        state: SessionState,
+        turn: int,
+        decision: Decision,
+        alert: Alert | None,
+        text: str,
+    ) -> None:
+        """落一行逐轮快照：报告曲线、'第几轮多少分'都从这份事实里读。"""
+        script = decision.script
+        top = sorted(decision.evidence, key=lambda ev: ev.weight, reverse=True)[:5]
+        state.rounds.append(
+            {
+                "turn": turn,
+                "score": decision.score,
+                "level": int(decision.level),
+                "stage_index": decision.stage_index,
+                "script_id": script.script_id if script else "",
+                "script_name": script.name if script else "",
+                "alert_id": alert.id if alert else None,
+                "evidence_codes": [ev.code for ev in top],
+                "text_excerpt": text[:60],
+            }
+        )
+        if len(state.rounds) > MAX_ROUNDS:
+            state.rounds = state.rounds[-MAX_ROUNDS:]
+
     # ---------- 干预 / 报告 ----------
-    def ack_alert(self, alert_id: str, action: str, note: str = "") -> Alert:
+    def get_alert(self, alert_id: str) -> Alert | None:
+        """先看内存热缓存，没有再回库（T-19：重启后单条告警仍查得到）。"""
         alert = self.alerts.get(alert_id)
         if alert is None:
-            raise KeyError(alert_id)
-        if action == "dismiss":
-            alert.status = AlertStatus.DISMISSED
-        else:
-            alert.status = AlertStatus.ACKED
-        if note:
-            alert.actions = [*alert.actions, f"备注：{note}"]
-        self.store.record_ack(alert.id, "dismissed" if action == "dismiss" else "acked")
+            alert = self.store.get_alert(alert_id)
+            if alert is not None:
+                self.alerts[alert_id] = alert
         return alert
 
+    def ack_alert(self, alert_id: str, action: str, note: str = "") -> Alert:
+        alert = self.get_alert(alert_id)
+        if alert is None:
+            raise KeyError(alert_id)
+        status = AlertStatus.DISMISSED if action == "dismiss" else AlertStatus.ACKED
+        stored = self.store.mark_acked(alert.id, status.value, note) or alert
+        self.alerts[stored.id] = stored
+        # T-19：重启后会话不在内存里，先 hydrate 再写回执，报告的"通知记录"才不会丢这条确认
+        state = self.sessions.get(stored.session_id) or self._hydrate(stored.session_id)
+        if state is not None:
+            record_ack_in_session(state, stored, action, note)
+            self.sessions[stored.session_id] = state
+            self._persist(state)
+        return stored
+
     def build_report(self, session_id: str) -> Report:
-        state = self.sessions.get(session_id)
+        state = self.sessions.get(session_id) or self._hydrate(session_id)
         if state is None or state.last_decision is None:
             raise KeyError(session_id)
         return build_report(
@@ -313,6 +409,8 @@ class DetectionEngine:
             decision=state.last_decision,
             notifications=state.notifications,
             text_count=len(state.texts),
+            rounds=list(state.rounds),
+            kb_version=self.kb.kb_version,
         )
 
     # ---------- 知识库自更新 ----------
@@ -330,12 +428,41 @@ class DetectionEngine:
         return added, case.id if added else "案例已存在"
 
     # ---------- 概览 ----------
+    def list_alerts(
+        self,
+        *,
+        session_id: str | None = None,
+        level_min: int = 0,
+        status: AlertStatus | None = None,
+        limit: int = 20,
+    ) -> list[Alert]:
+        """告警列表（T-18）：按会话 / 最低等级 / 状态过滤，新的在前。
+
+        T-19 起以库为准（重启后仍能列出来）；库为空时才退回内存热缓存。
+        """
+        items = self.store.list_alerts(
+            session_id=session_id,
+            level_min=level_min,
+            status=status,
+            limit=limit,
+        )
+        if not items:
+            items = list(self.alerts.values())
+            if session_id:
+                items = [a for a in items if a.session_id == session_id]
+            if level_min > 0:
+                items = [a for a in items if int(a.level) >= level_min]
+            if status is not None:
+                items = [a for a in items if a.status == status]
+            items.sort(key=lambda a: (a.created_at, a.id), reverse=True)
+            items = items[: max(1, min(limit, 200))]
+        for alert in items:
+            self.alerts.setdefault(alert.id, alert)
+        return items
+
     def stats(self) -> dict[str, object]:
-        return {
-            "sessions": len(self.sessions),
-            "alerts": len(self.alerts),
-            "open_alerts": sum(1 for a in self.alerts.values() if a.status == AlertStatus.OPEN),
-        }
+        """运行概览：会话 / 消息 / 告警总数一律从库里数（不是从内存数）。"""
+        return self.store.stats()
 
 
 @lru_cache(maxsize=1)
